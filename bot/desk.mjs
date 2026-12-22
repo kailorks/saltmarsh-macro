@@ -1,9 +1,10 @@
-// One step of the chase. Call it as often as you like: what is owned is read back from the venue every time, so a crash or
+// One step of the desk. Call it as often as you like: what is owned is read back from the venue every time, so a crash or
 // a sleeping laptop just carries on from wherever the account really is.
-import { FEE, RACE, equityFor, lean, margin, pick } from './strategy.mjs';
+import { DEFAULTS, FEE, RACE, blend, lean, odds, placeOf, returnFor } from './strategy.mjs';
 
 const BURST = 4; // orders between two looks at the account
 const SPACING = 1050; // ms between orders: a key may send 60 a minute
+const START = 100000; // every agent starts with this, and the board's returns count from it
 const BUFFER = 0.004; // share of equity kept back, so the last buy is not refused for a few cents
 
 const down = (x, step) => {
@@ -18,24 +19,24 @@ export function slice(want, cap, min) {
   return part >= min ? part : 0;
 }
 
-export async function step({ venue, touch, rivals, coins, instruments, state, save, log, commit8, now = Date.now, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function step({ venue, touch, others, coins, instruments, state, save, log, commit8, now = Date.now, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const [account, positions] = await Promise.all([venue.account(), venue.positions()]);
   const equity = Number(account.equity);
   const held = positions.filter((p) => Number(p.qty) > 0);
   const invested = held.reduce((a, p) => a + Number(p.market_value ?? p.qty * p.avg_cost), 0);
   const ours = equity - FEE * invested; // what is left after paying to get out
   const hoursLeft = (RACE.to - now()) / 3.6e6;
-  const [leader, score] = rivals.leader() ?? [];
-  if (!leader || !rivals.own()) return { busy: false, ours, note: 'no view of the race yet' };
-  const target = equityFor(score, rivals.own());
+  if (!others) return { busy: false, ours, note: 'no view of the predicted.gg board' }; // blind: change nothing
+  if (!coins.length) return { busy: false, ours, note: 'no prices yet' };
+  const place = placeOf(ours / START - 1, others);
 
-  // Which coin: the one already held, else the one with the best odds of covering the gap.
-  const gap = Math.max(0, target / ours - 1) + margin(hoursLeft);
-  const coin = pick(held.length ? coins.filter((c) => c.symbol === held[0].symbol) : coins, gap, hoursLeft);
-  if (!coin) return { busy: false, ours, note: 'no prices for the coin' };
-  const want = lean({ ours, target, was: state.lean, hoursLeft, chance: coin.odds });
+  // The odds that the basket gets us to the place we stop at, its own round-trip cost included.
+  const gap = Math.max(0, (START * (1 + (returnFor(DEFAULTS.stopAt, others) ?? 0))) / ours - 1);
+  const cost = coins.reduce((a, c) => a + c.cost, 0) / coins.length;
+  const chance = odds(blend(coins.map((c) => c.closes)), gap + cost, hoursLeft);
+  const want = lean({ place, was: state.lean, chance });
   if (want !== state.lean) {
-    log(`${want === 'in' ? `behind: into ${coin.symbol}, odds ${(100 * coin.odds).toFixed(0)}%` : 'ahead: to cash'} | ours ${ours.toFixed(0)}, ${leader} is worth ${target.toFixed(0)}, ${hoursLeft.toFixed(2)} h left`);
+    log(`${want === 'in' ? 'behind: into the basket' : 'ahead: to cash'} | place ${place} on the board, ours ${ours.toFixed(0)}, odds of ${DEFAULTS.stopAt}th ${(100 * chance).toFixed(0)}%, ${hoursLeft.toFixed(2)} h left`);
     state.lean = want;
     save();
   }
@@ -64,17 +65,23 @@ export async function step({ venue, touch, rivals, coins, instruments, state, sa
     return 0;
   };
 
+  const seen = { ours, place, chance, holds: held.length };
   if (want === 'in') {
+    // Always the smallest holding next, up to an even share. Once the cash is spent nothing is rebalanced.
     let cash = Number(account.cash) - BUFFER * equity;
-    for (let i = 0; i < BURST && cash > 0.006 * equity; i++) {
-      const t = touch(coin.symbol);
-      if (!t) { await wait(2000); break; } // the price feed is down
-      const room = Math.min(cash / (t.ask * (1 + FEE)), (0.24 * equity) / t.ask); // the venue takes at most 25% of equity per order
-      const got = await send(coin.symbol, 'buy', slice(room, Math.max(t.askQty, 0), Number(instruments[coin.symbol].min_qty)));
-      cash -= got * t.ask * (1 + FEE);
-      if (!got) await wait(400);
+    const share = ((1 - BUFFER) * equity) / coins.length;
+    const value = new Map(coins.map((c) => [c.symbol, 0]));
+    for (const p of held) if (value.has(p.symbol)) value.set(p.symbol, Number(p.market_value ?? p.qty * p.avg_cost));
+    for (let i = 0; i < BURST && cash > 0.006 * equity && value.size; i++) {
+      const [symbol, worth] = [...value].sort((a, b) => a[1] - b[1])[0];
+      const t = touch(symbol);
+      const room = t ? Math.min(cash / (t.ask * (1 + FEE)), (share - worth) / t.ask) : 0;
+      const got = room > 0 ? await send(symbol, 'buy', slice(room, t.askQty, Number(instruments[symbol].min_qty))) : 0;
+      cash -= got * (t?.ask ?? 0) * (1 + FEE);
+      if (got) value.set(symbol, worth + got * t.ask);
+      else { value.delete(symbol); await wait(400); } // nothing to be had right now: on to the next coin
     }
-    return { busy: cash > 0.006 * equity || sent > 0, ours, target, leader, coin: coin.symbol, odds: coin.odds };
+    return { busy: cash > 0.006 * equity || sent > 0, ...seen };
   }
   for (const p of held) {
     let left = Number(p.qty);
@@ -86,5 +93,5 @@ export async function step({ venue, touch, rivals, coins, instruments, state, sa
       if (!got) await wait(400);
     }
   }
-  return { busy: held.length > 0, ours, target, leader, coin: held[0]?.symbol ?? 'cash', odds: coin.odds };
+  return { busy: held.length > 0, ...seen };
 }

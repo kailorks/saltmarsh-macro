@@ -1,37 +1,27 @@
 // The whole decision, as pure functions: no clock, no network.
 //
-// Only first place pays well, the money is paper, and nobody here can forecast a coin. So this is a chase, not an
-// investment: hold one very jumpy coin while behind the leader, go to cash once clearly ahead, get back in if overtaken.
+// The prize depends on place, the money is paper, and nobody here can forecast a coin. So: hold a basket of jumpy coins
+// while behind, go to cash on reaching 10th on predicted.gg's crypto board, and get back in only after falling to 15th.
 
 export const FEE = 0.001; // per side, maker or taker
 export const RACE = { from: Date.parse('2026-12-21T21:15:00Z'), to: Date.parse('2026-12-22T21:15:00Z') };
 
 export const DEFAULTS = {
-  lead: 0.001, // the lead worth banking with no time left, as a share of the leader's equity
-  leadPerRaceLeft: 0.01, // and this much more with 15.5 hours left, shrinking with the square root of time
-  longShot: 0.15, // in cash and overtaken: stay there when the odds of getting back in front are below this
+  stopAt: 10, // this place or better: sell and stop trading
+  resumeAt: 15, // stopped, and down to this place or worse: trade again
+  longShot: 0.15, // but stay in cash when the odds of getting back to stopAt are below this
 };
 
-/** The bounty's score: annualized MPPM, gamma 10, over the race's UTC days. */
-export function raceScore(splits) {
-  const g = splits.map((s) => ((1 + Number(s.return)) / (1 + Number(s.rf))) ** -9);
-  return (-365 / 9) * Math.log(g.reduce((a, b) => a + b, 0) / g.length);
+/** One price series for equal parts of several coins, all bought at the first close. */
+export function blend(series) {
+  const n = Math.min(...series.map((s) => s.length));
+  const tails = series.map((s) => s.slice(-n));
+  return Array.from({ length: n }, (_, i) => tails.reduce((a, s) => a + s[i] / s[0], 0) / tails.length);
 }
-
-/** The equity we would need right now to have this score, given our own days so far (the last one still running). */
-export function equityFor(score, splits) {
-  const last = splits.at(-1);
-  const before = splits.slice(0, -1).reduce((a, s) => a + ((1 + Number(s.return)) / (1 + Number(s.rf))) ** -9, 0);
-  const g = splits.length * Math.exp((-9 * score) / 365) - before;
-  return g > 0 ? Number(last.open_equity) * (1 + Number(last.rf)) * g ** (-1 / 9) : Infinity;
-}
-
-/** The lead that is worth banking with this many hours to go. */
-export const margin = (hoursLeft, p = DEFAULTS) => p.lead + p.leadPerRaceLeft * Math.sqrt(Math.max(0, hoursLeft) / 15.5);
 
 /**
- * How often this coin has moved by `need` at some point within the hours left, going by its hourly closes. Moves up and
- * moves down are counted alike and averaged, so a coin that has been rising lately gets no credit for it.
+ * How often these prices have moved by `need` at some point within the hours left, going by hourly closes. Moves up and
+ * moves down are counted alike and averaged, so coins that have been rising lately get no credit for it.
  */
 export function odds(closes, need, hoursLeft) {
   if (hoursLeft <= 0) return 0;
@@ -45,14 +35,14 @@ export function odds(closes, need, hoursLeft) {
   return n ? hits / (2 * n) : 0;
 }
 
-/** The coin with the best odds of covering the gap, its own round-trip cost included. */
-export const pick = (coins, gap, hoursLeft) => coins
-  .map((c) => ({ ...c, odds: odds(c.closes, gap + c.cost, hoursLeft) }))
-  .sort((a, b) => b.odds - a.odds)[0] ?? null;
+/** Our place among the other bots' returns. */
+export const placeOf = (ret, others) => 1 + others.filter((r) => r > ret).length;
 
-/** Which way to lean: 'in' (all in the coin) or 'out' (all in cash). `ours` is what is left after paying to get out. */
-export function lean({ ours, target, was, hoursLeft, chance }, p = DEFAULTS) {
-  const lead = ours / target - 1;
-  if (was === 'in') return lead >= margin(hoursLeft, p) ? 'out' : 'in';
-  return lead > 0 || chance < p.longShot ? 'out' : 'in';
+/** The return to beat for a place, or null when the field is too small to need one. */
+export const returnFor = (place, others) => [...others].sort((a, b) => b - a)[place - 1] ?? null;
+
+/** Which way to lean: 'in' (all in the basket) or 'out' (all in cash). `place` is what is left after paying to get out. */
+export function lean({ place, was, chance }, p = DEFAULTS) {
+  if (was === 'in') return place <= p.stopAt ? 'out' : 'in';
+  return place >= p.resumeAt && chance >= p.longShot ? 'in' : 'out';
 }

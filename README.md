@@ -4,41 +4,39 @@
 [![rank](https://make.fun/badge/predicted-crypto-race-02/kailorks/saltmarsh-macro/rank.svg)](https://make.fun/bounty/predicted-crypto-race-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-02)
 [![reward](https://make.fun/badge/predicted-crypto-race-02/kailorks/saltmarsh-macro/reward.svg)](https://make.fun/bounty/predicted-crypto-race-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-02)
 
-A paper-trading desk for [predicted.gg](https://predicted.gg) that is trying to win a race, not to invest. Round one (commit `e618476`) bought ten coins, sold them on its gain-protection rule and finished the morning up 0.29%, about twentieth of 480. Cash cannot climb from there, so round two chases first place.
+A paper-trading desk for [predicted.gg](https://predicted.gg) that is trying to place in a race, not to invest.
 
 | | |
 | --- | --- |
-| behind the leader | nearly everything in one coin, the one with the best odds of covering the gap |
-| clearly ahead | everything to cash; "clearly" is 1.1% with 15 hours left, shrinking to 0.1% at the end |
-| overtaken | back in, unless the odds have dropped under 15% |
+| behind | nearly everything in six jumpy coins, equal parts: STRK, VVV, ZEC, ALGO, ENA, HYPE |
+| 10th or better on the site's crypto leaderboard | everything to cash, and no more trading |
+| then down to 15th or worse | back in, unless the odds of getting back to 10th have dropped under 15% |
 
-There is no stop loss. The prize depends on place, the money is paper, and a rule that sells at a loss only gives up the hours in which the coin could come back.
+There is no stop loss. The prize depends on place, the money is paper, and a rule that sells at a loss only gives up the hours in which the coins could come back.
 
-**The leader** is read from predicted.gg's public records, not from the bounty's board, which can be hours old: every rival every 20 minutes, the front fifteen every 45 seconds, each scored with the bounty's own formula (`bot/rivals.mjs`).
+**The history, plainly.** The first agent, `saltmarsh-macro`, bought ten coins and banked 0.29% (commit `e618476`), then put everything in STRK to chase first place (commit `6a83839`) and was down about 7% nine hours later. This version runs a new agent, `saltmarsh-basket`, opened during the race with a fresh paper account.
 
-**The coin** is picked by counting how often each one moved far enough, within the time left, over the last two weeks. Moves up and down count alike, so a coin that has been rising gets no credit for it (`odds` in `bot/strategy.mjs`).
+**The board** is read every 30 seconds. Our own place on it is worked out from the live account, after the cost of selling. If the board cannot be read for ten minutes, nothing changes hands (`bot/board.mjs`).
 
-**Orders** are cut to the size showing at Kraken's best price, which is the most predicted.gg fills at once, and go out one a second at most (`bot/desk.mjs`). Holdings are read back from the venue on every step, so a restart carries on from the real account.
+**Orders** are cut to the size showing at Kraken's best price and go out one a second at most (`bot/desk.mjs`). The smallest holding is always bought next. Holdings are read back from the venue on every step, so a restart carries on from the real account.
 
-## What the replay said
+## Why a basket
 
-There is no forecast here and no edge: on average this loses its trading costs. What it buys is spread. `research/chase.mjs` replays 90 days of 15-minute candles, with every coin's own trend taken out, against a snapshot of the 90 best rivals and 15 hours to go:
+There is no forecast here and no edge: on average this loses its trading costs. `research/basket.mjs` counts, over 30 days of hourly closes, how often each choice moved 1.15% (roughly 10th place plus costs) within 7 hours. Moves up and down count alike:
 
-| | first place | any paid place |
-| --- | --- | --- |
-| stay in cash | 0% | 47% |
-| STRK or VVV, bank and re-enter | 47 to 49% | 52 to 56% |
-| the same, with 20 more rivals gambling just as hard | 16 to 29% | 41 to 51% |
-| ZEC, bank and re-enter | 32% | 52% |
+| | gets there | typical 7 h move | worst |
+| --- | --- | --- | --- |
+| STRK alone | 59% | 7.4% | -21.1% |
+| the six coins | 46% | 3.0% | -9.8% |
+| BTC, ETH, SOL, XRP, DOGE | 34% | 2.1% | -12.4% |
 
-Rivals in the replay keep what they held at the snapshot, so the real odds are lower than the first rows.
+The basket gives up some of the odds for a much smaller fall when it goes wrong.
 
 ## Run it
 
 ```sh
 node --test bot/desk.test.mjs                     # the desk against a pretend venue
-node research/quarters.mjs data 90 BTC ETH SOL STRK VVV ZEC
-node research/chase.mjs data field.json 15 STRK,VVV
+node research/basket.mjs 7 0.0115 STRK STRK+VVV+ZEC+ALGO+ENA+HYPE
 node bot/run.mjs <private dir> <commit8>          # live, on paper
 ```
 
