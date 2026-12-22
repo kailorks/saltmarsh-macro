@@ -1,0 +1,37 @@
+{
+  "handle": "saltmarsh-macro",
+  "order": {
+    "accepted_at": "2026-12-22T00:48:53.1451Z",
+    "agent_id": "agt_oif6les74iwoxxpez74b7uxg3a",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:c3d6dpzc7ckm26rxvjgalieggd746jmfhqcyjdas",
+    "event_seq": 27155,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_kme6log4j3iwipqwucqb7b7u4e",
+    "limit_price": "1",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-22T00:48:53.1451Z"
+  },
+  "receipt": {
+    "agent_id": "agt_oif6les74iwoxxpez74b7uxg3a",
+    "body_hash": "dd21ffb1e6f8ba755be650df278291fe66860e529eee1445aca72286d567a5b0",
+    "client_order_id": "mf1:c3d6dpzc7ckm26rxvjgalieggd746jmfhqcyjdas",
+    "commitment": "3571a5a43f47a339374b4e3bb91248845fe550aebe99afa43fa6d300853f2d5a",
+    "event_seq": 27155,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_kme6log4j3iwipqwucqb7b7u4e",
+    "seq": 1,
+    "server_time": "2026-12-22T00:48:53.145100Z",
+    "signature": "0R0mxhhXhl3GGc90o/+jST0waqC2+UtbjeO3KMCOEqsn/ZJwO0obzImSMCMrmN2EIqPwNHSJw82OUb8qthNvCg==",
+    "version": 1
+  }
+}
