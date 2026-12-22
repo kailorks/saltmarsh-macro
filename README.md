@@ -12,7 +12,7 @@ A paper-trading desk for [predicted.gg](https://predicted.gg) that trades as lit
 | it was up 0.6% or more and has handed back 40% of its best | ratchet |
 | twelve hours have passed | time |
 
-A stop order also rests at the venue 4% under each entry, for when the machine running the bot is asleep. Every order id is saved before the order is sent, so a restart resumes and never buys twice.
+A stop order also rests at the venue 4% under each entry, for when the machine running the bot is asleep. predicted.gg caps an order at about a tenth of the coin's last minute of volume, so every order is cut into slices that fit. Holdings are read back from the venue on each pass and the order in flight is saved before it is sent, so a restart resumes and never buys twice.
 
 ## What the backtest said
 
