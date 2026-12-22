@@ -1,41 +1,58 @@
-// The whole decision, as pure functions: no clock, no network. The live bot and the backtest both call this file.
+// The whole decision, as pure functions: no clock, no network.
 //
-// The momentum version of this file lost 13 bp a day over 180 days, so it was thrown away. What is left makes no
-// forecast: buy one wide basket once, pay the fee twice, and decide only how the day may end.
+// Only first place pays well, the money is paper, and nobody here can forecast a coin. So this is a chase, not an
+// investment: hold one very jumpy coin while behind the leader, go to cash once clearly ahead, get back in if overtaken.
+
+export const FEE = 0.001; // per side, maker or taker
+export const RACE = { from: Date.parse('2026-12-21T21:15:00Z'), to: Date.parse('2026-12-22T21:15:00Z') };
 
 export const DEFAULTS = {
-  gross: 0.6, // share of equity invested
-  stop: 0.012, // all to cash after losing this share of the opening equity
-  arm: 0.006, // a gain this large starts the ratchet
-  giveBack: 0.4, // then all to cash after handing back this share of the best gain
-  hours: 12, // all to cash after this long, whatever happened
-  volHours: 48, // hours of returns behind each coin's volatility
+  lead: 0.001, // the lead worth banking with no time left, as a share of the leader's equity
+  leadPerRaceLeft: 0.01, // and this much more with 15.5 hours left, shrinking with the square root of time
+  longShot: 0.15, // in cash and overtaken: stay there when the odds of getting back in front are below this
 };
 
-/** Root mean square hourly return over the last n hours. */
-export function volatility(closes, n) {
-  const xs = closes.slice(-n - 1);
-  if (xs.length < n + 1) return null;
-  let sum = 0;
-  for (let i = 1; i < xs.length; i++) sum += Math.log(xs[i] / xs[i - 1]) ** 2;
-  return Math.sqrt(sum / n);
+/** The bounty's score: annualized MPPM, gamma 10, over the race's UTC days. */
+export function raceScore(splits) {
+  const g = splits.map((s) => ((1 + Number(s.return)) / (1 + Number(s.rf))) ** -9);
+  return (-365 / 9) * Math.log(g.reduce((a, b) => a + b, 0) / g.length);
 }
 
-/** Basket weights (share of equity): quieter coins get more, so no single coin decides the day. */
-export function basket(history, p = DEFAULTS) {
-  const inverse = {};
-  for (const [symbol, closes] of Object.entries(history)) {
-    const vol = volatility(closes, p.volHours);
-    if (vol > 0) inverse[symbol] = 1 / vol;
+/** The equity we would need right now to have this score, given our own days so far (the last one still running). */
+export function equityFor(score, splits) {
+  const last = splits.at(-1);
+  const before = splits.slice(0, -1).reduce((a, s) => a + ((1 + Number(s.return)) / (1 + Number(s.rf))) ** -9, 0);
+  const g = splits.length * Math.exp((-9 * score) / 365) - before;
+  return g > 0 ? Number(last.open_equity) * (1 + Number(last.rf)) * g ** (-1 / 9) : Infinity;
+}
+
+/** The lead that is worth banking with this many hours to go. */
+export const margin = (hoursLeft, p = DEFAULTS) => p.lead + p.leadPerRaceLeft * Math.sqrt(Math.max(0, hoursLeft) / 15.5);
+
+/**
+ * How often this coin has moved by `need` at some point within the hours left, going by its hourly closes. Moves up and
+ * moves down are counted alike and averaged, so a coin that has been rising lately gets no credit for it.
+ */
+export function odds(closes, need, hoursLeft) {
+  if (hoursLeft <= 0) return 0;
+  const span = Math.max(1, Math.round(hoursLeft));
+  const x = Math.log(1 + need * Math.sqrt(Math.max(1, 1 / hoursLeft))); // under an hour: a longer way to go in one candle
+  let hits = 0, n = 0;
+  for (let i = 0; i + span < closes.length; i++, n++) {
+    const path = closes.slice(i + 1, i + 1 + span).map((c) => Math.log(c / closes[i]));
+    hits += (Math.max(...path) >= x) + (Math.min(...path) <= -x);
   }
-  const total = Object.values(inverse).reduce((a, b) => a + b, 0);
-  return Object.fromEntries(Object.entries(inverse).map(([s, x]) => [s, (p.gross * x) / total]));
+  return n ? hits / (2 * n) : 0;
 }
 
-/** Why everything should go to cash now, or null to keep holding. Gains are shares of the opening equity. */
-export function exitReason({ gain, best, hoursHeld }, p = DEFAULTS) {
-  if (gain <= -p.stop) return 'stop';
-  if (best >= p.arm && gain <= best * (1 - p.giveBack)) return 'ratchet';
-  if (hoursHeld >= p.hours) return 'time';
-  return null;
+/** The coin with the best odds of covering the gap, its own round-trip cost included. */
+export const pick = (coins, gap, hoursLeft) => coins
+  .map((c) => ({ ...c, odds: odds(c.closes, gap + c.cost, hoursLeft) }))
+  .sort((a, b) => b.odds - a.odds)[0] ?? null;
+
+/** Which way to lean: 'in' (all in the coin) or 'out' (all in cash). `ours` is what is left after paying to get out. */
+export function lean({ ours, target, was, hoursLeft, chance }, p = DEFAULTS) {
+  const lead = ours / target - 1;
+  if (was === 'in') return lead >= margin(hoursLeft, p) ? 'out' : 'in';
+  return lead > 0 || chance < p.longShot ? 'out' : 'in';
 }

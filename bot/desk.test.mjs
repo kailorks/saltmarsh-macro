@@ -1,81 +1,130 @@
-// The desk against a pretend venue with the real one's volume cap: `node --test bot/desk.test.mjs`
+// The desk against a pretend venue that fills like the real one: `node --test bot/desk.test.mjs`
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { COINS, pass, slice } from './desk.mjs';
-import { basket, exitReason } from './strategy.mjs';
+import { slice, step } from './desk.mjs';
+import { clean, watch } from './rivals.mjs';
+import { RACE, equityFor, lean, margin, odds, pick, raceScore } from './strategy.mjs';
 import { bindNonce } from './venue.mjs';
 
-const HOUR = 3.6e6;
-const instruments = Object.fromEntries(COINS.map((s) => [s, { price_increment: '0.01', qty_increment: '0.0001', min_qty: '0.05' }]));
-const closes = async (s) => [...Array.from({ length: 60 }, (_, i) => 100 * (1 + 0.01 * Math.sin(i * (1 + COINS.indexOf(s))))), 100];
+const HOUR = 3.6e6, SYMBOLS = ['WILD-USD', 'CALM-USD'];
+const instruments = Object.fromEntries(SYMBOLS.map((s) => [s, { qty_increment: '0.0001', min_qty: '0.05' }]));
+const wave = (size) => Array.from({ length: 200 }, (_, i) => 100 * (1 + size * Math.sin(i / 3)));
+const coins = [{ symbol: 'CALM-USD', closes: wave(0.001), cost: 0.0025 }, { symbol: 'WILD-USD', closes: wave(0.05), cost: 0.0025 }];
+const split = (ret, open = 100000) => ({ return: String(ret), rf: '0.00001', open_equity: String(open), close_equity: String(open * (1 + ret)) });
 
-function world({ cap = Infinity, loseReply = -1 } = {}) {
-  const w = { price: 100, cash: 100000, qty: {}, orders: new Map(), sent: 0, now: 0 };
-  w.equity = () => w.cash + Object.values(w.qty).reduce((a, q) => a + q * w.price, 0);
+function world({ show = 20, hoursLeft = 15, leader = 0.0146, cap = Infinity } = {}) {
+  const w = { price: 100, cash: 100290, qty: {}, orders: new Map(), refused: 0, now: RACE.to - hoursLeft * HOUR, leader, loseReply: false };
+  w.equity = () => w.cash + Object.values(w.qty).reduce((a, q) => a + q * w.price * 0.9995, 0);
   w.venue = {
-    account: async () => ({ equity: String(w.equity()) }),
-    positions: async () => Object.entries(w.qty).map(([symbol, q]) => ({ symbol, qty: String(q), avg_cost: '100', mark_price: String(w.price) })),
-    openOrders: async () => [...w.orders.values()].filter((o) => o.status === 'accepted'),
-    cancel: async (id) => { w.orders.get(id).status = 'cancelled'; },
+    account: async () => ({ equity: String(w.equity()), cash: String(w.cash) }),
+    positions: async () => Object.entries(w.qty).map(([symbol, q]) => ({ symbol, qty: String(q), avg_cost: '100', market_value: String(q * w.price * 0.9995) })),
     order: async (b) => {
-      if (w.orders.has(b.client_order_id)) return { order: w.orders.get(b.client_order_id) };
-      if (Number(b.qty) > cap) throw Object.assign(new Error(`{"max_qty":"${cap}","reason":"volume_cap"}`), { status: 422 });
-      const o = { ...b, id: b.client_order_id, status: b.type === 'stop' ? 'accepted' : 'filled' };
-      w.orders.set(o.id, o);
-      if (b.type === 'market') {
-        const q = (b.side === 'buy' ? 1 : -1) * Number(b.qty);
-        w.qty[b.symbol] = (w.qty[b.symbol] ?? 0) + q;
-        w.cash -= q * w.price;
-        if (Math.abs(w.qty[b.symbol]) < 1e-9) delete w.qty[b.symbol];
-      }
-      if (w.sent++ === loseReply) throw new Error('reply lost');
-      return { order: o };
+      assert.ok(!w.orders.has(b.client_order_id), 'an order number was used twice');
+      const q = Number(b.qty), p = w.price * (b.side === 'buy' ? 1.0005 : 0.9995);
+      if (q > cap) { w.refused++; throw Object.assign(new Error(`{"max_qty":"${cap}","reason":"volume_cap"}`), { status: 422 }); }
+      assert.ok(q * p <= 0.25 * w.equity() || b.side === 'sell', 'over a quarter of the equity in one order');
+      w.orders.set(b.client_order_id, { ...b, at: w.now });
+      const sign = b.side === 'buy' ? 1 : -1;
+      w.qty[b.symbol] = (w.qty[b.symbol] ?? 0) + sign * q;
+      w.cash -= sign * q * p + 0.001 * q * p;
+      assert.ok(w.cash >= 0, 'spent more than there was');
+      assert.ok(w.qty[b.symbol] > -1e-6, 'sold more than was held');
+      if (w.qty[b.symbol] < 1e-3) delete w.qty[b.symbol];
+      if (w.loseReply) { w.loseReply = false; throw new Error('reply lost'); }
+      return { order: b };
     },
   };
-  w.state = { phase: 'new', n: 0 };
-  w.pass = () => pass({ venue: w.venue, closes, instruments, state: w.state, save() {}, commit8: 'abcdef12', now: w.now += 5000, log() {}, lastExit: 20 * HOUR });
-  w.run = async (n) => { for (let i = 0; i < n && w.state.phase !== 'done'; i++) await w.pass().catch((e) => { if (e.message !== 'reply lost') throw e; }); };
-  w.all = (type) => [...w.orders.values()].filter((o) => o.type === type);
+  w.state = { lean: 'out', n: 609 };
+  w.lines = [];
+  const rivals = { leader: () => ['rival', raceScore([split(0), split(w.leader)])], own: () => [split(0), split(0.0029)] };
+  w.step = () => step({ venue: w.venue, touch: () => ({ bid: w.price * 0.9995, ask: w.price * 1.0005, bidQty: show, askQty: show }), rivals, coins, instruments, state: w.state, save() {}, log: (l) => w.lines.push(l), commit8: 'abcdef12', now: () => w.now, wait: async (ms) => { w.now += ms; } });
+  w.run = async (max = 400) => { for (let i = 0; i < max; i++) { const r = await w.step().catch((e) => { if (e.message !== 'reply lost') throw e; return { busy: true }; }); w.now += 100; if (!r.busy) return r; } throw new Error('never settled'); };
+  w.held = () => Object.keys(w.qty);
   return w;
 }
 
-for (const cap of [Infinity, 15]) {
-  test(`fills the basket, rests stops, and is flat after twelve hours (cap ${cap})`, async () => {
-    const w = world({ cap });
-    w.orders.set('bind', { id: 'bind', client_order_id: 'mf1:xyz', status: 'accepted' });
-    await w.run(40);
-    assert.equal(Object.keys(w.qty).length, 10);
-    assert.ok(w.cash > 39990 && w.cash < 42000, `cash ${w.cash}`);
-    for (const s of COINS) {
-      const covered = w.all('stop').filter((o) => o.symbol === s).reduce((a, o) => a + Number(o.qty), 0);
-      assert.ok(covered <= w.qty[s] + 1e-9 && covered > 0.5 * w.qty[s]);
-    }
-    w.now = 12 * HOUR;
-    await w.run(60);
-    assert.equal(w.state.phase, 'done');
-    assert.equal(w.state.why, 'time');
-    assert.deepEqual(w.qty, {});
-    assert.equal(w.orders.get('bind').status, 'accepted');
-    assert.ok([...w.orders.keys()].every((id) => id === 'bind' || /^mf1\.abcdef12\.\d+$/.test(id)));
-  });
-}
-
-test('an order whose reply was lost is not sent twice', async () => {
-  for (let k = 0; k < 10; k++) {
-    const w = world({ loseReply: k });
-    await w.run(10);
-    assert.ok(w.cash > 39990, `cash ${w.cash}`);
-    assert.equal(w.all('market').length, 10);
-  }
+test('behind the leader: everything goes into the jumpy coin, never faster than an order a second', async () => {
+  const w = world();
+  await w.run();
+  assert.deepEqual(w.held(), ['WILD-USD']);
+  assert.ok(w.cash > 0 && w.cash < 0.01 * w.equity(), `cash ${w.cash}`);
+  const sent = [...w.orders.values()].map((o) => o.at);
+  for (let i = 1; i < sent.length; i++) assert.ok(sent[i] - sent[i - 1] >= 1050);
+  assert.ok([...w.orders.keys()].every((id, i) => id === `mf1.abcdef12.${610 + i}`));
 });
 
-test('a fall while still buying reaches the stop', async () => {
-  const w = world({ cap: 9 });
-  await w.run(3);
-  w.price = 90;
-  await w.run(60);
-  assert.equal(w.state.why, 'stop');
-  assert.deepEqual(w.qty, {});
+test('clearly ahead: to cash. Overtaken: back in. A small lead is not banked', async () => {
+  const w = world();
+  await w.run();
+  w.price = 102;
+  await w.run();
+  assert.equal(w.held().length, 1, 'a thin lead with hours to go was sold');
+  w.price = 103;
+  await w.run();
+  assert.deepEqual(w.held(), []);
+  assert.ok(w.equity() / 100000 - 1 > 0.0146);
+  const banked = w.orders.size;
+  await w.run();
+  assert.equal(w.orders.size, banked, 'traded while in front');
+  w.leader = 0.04;
+  await w.run();
+  assert.deepEqual(w.held(), ['WILD-USD']);
+});
+
+test('overtaken with minutes left and far behind: stays in cash', async () => {
+  const w = world({ hoursLeft: 0.2, leader: 0.09 });
+  await w.run();
+  assert.deepEqual(w.held(), []);
+  assert.equal(w.orders.size, 0);
+});
+
+test('the venue allows less than the screen shows: sends what it allows', async () => {
+  const w = world({ show: 200, cap: 30 });
+  await w.run();
+  assert.ok(w.cash < 0.01 * w.equity());
+  assert.ok(w.refused > 0);
+  assert.ok([...w.orders.values()].every((o) => Number(o.qty) <= 30));
+});
+
+test('a lost reply neither overspends nor reuses a number', async () => {
+  const w = world();
+  for (let k = 0; k < 5; k++) { w.loseReply = true; await w.step().catch(() => {}); }
+  await w.run();
+  assert.ok(w.cash > 0 && w.cash < 0.01 * w.equity());
+});
+
+test('the equity needed for a score gives exactly that score', () => {
+  for (const r of [-0.02, 0, 0.0146, 0.05]) {
+    const theirs = raceScore([split(0.0008), split(r)]);
+    const need = equityFor(theirs, [split(0), split(0.0029)]);
+    assert.ok(Math.abs(raceScore([split(0), split(need / 100000 - 1)]) - theirs) < 1e-9);
+  }
+  assert.ok(Math.abs(raceScore([split(0), split(0.0029)]) - 0.52) < 0.03); // what predicted.gg's record gives for round one
+});
+
+test('odds count both directions, shrink with distance and time, and pick the jumpy coin', () => {
+  const rising = Array.from({ length: 200 }, (_, i) => 100 * 1.001 ** i);
+  assert.ok(Math.abs(odds(rising, 0.005, 10) - 0.5) < 1e-9); // it only ever rose, and still gets no more than even odds
+  assert.ok(odds(wave(0.05), 0.02, 10) > odds(wave(0.05), 0.06, 10));
+  assert.ok(odds(wave(0.05), 0.02, 10) > odds(wave(0.05), 0.02, 0.1));
+  assert.equal(pick(coins, 0.02, 15).symbol, 'WILD-USD');
+  assert.ok(margin(15) > margin(1) && margin(0) > 0);
+  assert.equal(lean({ ours: 1, target: 1.01, was: 'out', hoursLeft: 5, chance: 0.1 }), 'out');
+  assert.equal(lean({ ours: 1, target: 1.01, was: 'out', hoursLeft: 5, chance: 0.2 }), 'in');
+});
+
+test('the leader is the best clean record, and one failed read loses nothing', async () => {
+  const gates = { pre_window_fills: 0, out_of_class_fills: 0, liquidations: 0, tagged_orders: 10, orders_accepted: 10 };
+  const book = { me: [0.003, gates], a: [0.01, gates], b: [0.02, gates], cheat: [0.5, { ...gates, tagged_orders: 1 }] };
+  let down = false;
+  const r = watch('me', { handles: async () => Object.keys(book), record: async (h) => { if (down) throw new Error('down'); return { splits: [split(0), split(book[h][0])], gates: book[h][1] }; } });
+  await r.scan();
+  assert.equal(r.leader()[0], 'b');
+  assert.equal(r.place(raceScore(r.own())), 3);
+  down = true;
+  assert.equal(await r.front(), 3);
+  assert.equal(r.leader()[0], 'b');
+  assert.equal(clean({ gates: { ...gates, liquidations: 1 } }), false);
 });
 
 test('slices leave no scrap behind', () => {
@@ -83,20 +132,6 @@ test('slices leave no scrap behind', () => {
   assert.equal(slice(1, 0.4, 0.1), 0.4);
   assert.equal(slice(1, 0.95, 0.1), 0.9);
   assert.equal(slice(1, 0.05, 0.1), 0);
-});
-
-test('exit reasons', () => {
-  assert.equal(exitReason({ gain: 0.001, best: 0.002, hoursHeld: 1 }), null);
-  assert.equal(exitReason({ gain: 0.004, best: 0.01, hoursHeld: 1 }), 'ratchet');
-  assert.equal(exitReason({ gain: 0.009, best: 0.01, hoursHeld: 12 }), 'time');
-});
-
-test('weights add up and favour the quiet coin', () => {
-  const calm = Array.from({ length: 60 }, (_, i) => 100 + (i % 2));
-  const wild = Array.from({ length: 60 }, (_, i) => 100 + 5 * (i % 2));
-  const w = basket({ calm, wild });
-  assert.ok(w.calm > w.wild);
-  assert.ok(Math.abs(w.calm + w.wild - 0.6) < 1e-12);
 });
 
 test('bind nonce has the shape the rules ask for', () => {

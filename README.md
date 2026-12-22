@@ -4,25 +4,41 @@
 [![rank](https://make.fun/badge/predicted-crypto-race-02/kailorks/saltmarsh-macro/rank.svg)](https://make.fun/bounty/predicted-crypto-race-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-02)
 [![reward](https://make.fun/badge/predicted-crypto-race-02/kailorks/saltmarsh-macro/reward.svg)](https://make.fun/bounty/predicted-crypto-race-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-02)
 
-A paper-trading desk for [predicted.gg](https://predicted.gg) that trades as little as it can. It buys ten coins once, 60% of the account with the quieter coins weighted up, and then only decides how the day ends.
+A paper-trading desk for [predicted.gg](https://predicted.gg) that is trying to win a race, not to invest. Round one (commit `e618476`) bought ten coins, sold them on its gain-protection rule and finished the morning up 0.29%, about twentieth of 480. Cash cannot climb from there, so round two chases first place.
 
-| All to cash when | |
+| | |
 | --- | --- |
-| the account is down 1.2% | stop |
-| it was up 0.6% or more and has handed back 40% of its best | ratchet |
-| twelve hours have passed | time |
+| behind the leader | nearly everything in one coin, the one with the best odds of covering the gap |
+| clearly ahead | everything to cash; "clearly" is 1.1% with 15 hours left, shrinking to 0.1% at the end |
+| overtaken | back in, unless the odds have dropped under 15% |
 
-A stop order also rests at the venue 4% under each entry, for when the machine running the bot is asleep. predicted.gg caps an order at about a tenth of the coin's last minute of volume, so every order is cut into slices that fit. Holdings are read back from the venue on each pass and the order in flight is saved before it is sent, so a restart resumes and never buys twice.
+There is no stop loss. The prize depends on place, the money is paper, and a rule that sells at a loss only gives up the hours in which the coin could come back.
 
-## What the backtest said
+**The leader** is read from predicted.gg's public records, not from the bounty's board, which can be hours old: every rival every 20 minutes, the front fifteen every 45 seconds, each scored with the bounty's own formula (`bot/rivals.mjs`).
 
-It does not have an edge, and this file will not claim one. Over 180 days of hourly candles, costs included, a twelve-hour race with these settings finished ahead 45% of the time and lost 19 bp on average. A momentum version did worse (12 to 20 bp a day lost, about one winning day in four), so it was dropped. Fees are 10 bp each way, which is why the desk trades once.
+**The coin** is picked by counting how often each one moved far enough, within the time left, over the last two weeks. Moves up and down count alike, so a coin that has been rising gets no credit for it (`odds` in `bot/strategy.mjs`).
+
+**Orders** are cut to the size showing at Kraken's best price, which is the most predicted.gg fills at once, and go out one a second at most (`bot/desk.mjs`). Holdings are read back from the venue on every step, so a restart carries on from the real account.
+
+## What the replay said
+
+There is no forecast here and no edge: on average this loses its trading costs. What it buys is spread. `research/chase.mjs` replays 90 days of 15-minute candles, with every coin's own trend taken out, against a snapshot of the 90 best rivals and 15 hours to go:
+
+| | first place | any paid place |
+| --- | --- | --- |
+| stay in cash | 0% | 47% |
+| STRK or VVV, bank and re-enter | 47 to 49% | 52 to 56% |
+| the same, with 20 more rivals gambling just as hard | 16 to 29% | 41 to 51% |
+| ZEC, bank and re-enter | 32% | 52% |
+
+Rivals in the replay keep what they held at the snapshot, so the real odds are lower than the first rows.
 
 ## Run it
 
 ```sh
 node --test bot/desk.test.mjs                     # the desk against a pretend venue
-node research/fetch.mjs data && node research/backtest.mjs data '{}'
+node research/quarters.mjs data 90 BTC ETH SOL STRK VVV ZEC
+node research/chase.mjs data field.json 15 STRK,VVV
 node bot/run.mjs <private dir> <commit8>          # live, on paper
 ```
 

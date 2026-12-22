@@ -1,120 +1,90 @@
-// One pass of the trading desk. Call it as often as you like. What is owned is always read back from the venue, and the
-// order in flight is saved before it goes out, so a crash or a sleeping laptop resumes instead of doubling up.
-import { DEFAULTS, basket, exitReason } from './strategy.mjs';
+// One step of the chase. Call it as often as you like: what is owned is read back from the venue every time, so a crash or
+// a sleeping laptop just carries on from wherever the account really is.
+import { FEE, RACE, equityFor, lean, margin, pick } from './strategy.mjs';
 
-export const COINS = 'BTC ETH SOL XRP DOGE LINK SUI AAVE HYPE ZEC'.split(' ').map((c) => `${c}-USD`);
-const BACKSTOP = 0.04; // stop orders resting at the venue, this far below entry, for when the machine is off
-const BUYING = 30 * 60e3; // how long to keep filling the basket before living with what was bought
-const DUST = 0.03; // a gap smaller than this share of a coin's target is left alone
-const MAX_STOPS = 8; // stop orders per coin
+const BURST = 4; // orders between two looks at the account
+const SPACING = 1050; // ms between orders: a key may send 60 a minute
+const BUFFER = 0.004; // share of equity kept back, so the last buy is not refused for a few cents
 
 const down = (x, step) => {
   const places = (String(step).split('.')[1] ?? '').length;
   return (Math.floor(x / Number(step) + 1e-6) * Number(step)).toFixed(places);
 };
 
-/** How much to send when the venue caps an order at `cap`: never leaves a scrap too small to trade. Zero means wait. */
+/** How much to send when at most `cap` fits: never leaves a scrap too small to trade. Zero means wait. */
 export function slice(want, cap, min) {
   if (want <= cap) return want;
   const part = want - cap < min ? want - min : cap;
   return part >= min ? part : 0;
 }
 
-export async function pass({ venue, closes, instruments, state, save, commit8, now, log, params = DEFAULTS, lastExit }) {
-  // Sends one order, cut down to the venue's volume cap when it says so. Returns the quantity sent.
-  const send = async (symbol, body, want) => {
+export async function step({ venue, touch, rivals, coins, instruments, state, save, log, commit8, now = Date.now, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  const [account, positions] = await Promise.all([venue.account(), venue.positions()]);
+  const equity = Number(account.equity);
+  const held = positions.filter((p) => Number(p.qty) > 0);
+  const invested = held.reduce((a, p) => a + Number(p.market_value ?? p.qty * p.avg_cost), 0);
+  const ours = equity - FEE * invested; // what is left after paying to get out
+  const hoursLeft = (RACE.to - now()) / 3.6e6;
+  const [leader, score] = rivals.leader() ?? [];
+  if (!leader || !rivals.own()) return { busy: false, ours, note: 'no view of the race yet' };
+  const target = equityFor(score, rivals.own());
+
+  // Which coin: the one already held, else the one with the best odds of covering the gap.
+  const gap = Math.max(0, target / ours - 1) + margin(hoursLeft);
+  const coin = pick(held.length ? coins.filter((c) => c.symbol === held[0].symbol) : coins, gap, hoursLeft);
+  if (!coin) return { busy: false, ours, note: 'no prices for the coin' };
+  const want = lean({ ours, target, was: state.lean, hoursLeft, chance: coin.odds });
+  if (want !== state.lean) {
+    log(`${want === 'in' ? `behind: into ${coin.symbol}, odds ${(100 * coin.odds).toFixed(0)}%` : 'ahead: to cash'} | ours ${ours.toFixed(0)}, ${leader} is worth ${target.toFixed(0)}, ${hoursLeft.toFixed(2)} h left`);
+    state.lean = want;
+    save();
+  }
+
+  let sent = 0;
+  const send = async (symbol, side, quantity) => {
     const inst = instruments[symbol];
-    let qty = want;
-    for (let tries = 0; tries < 2; tries++) {
-      const text = down(qty, inst.qty_increment);
-      if (Number(text) < Number(inst.min_qty)) return 0;
-      state.inFlight = { client_order_id: `mf1.${commit8}.${++state.n}`, symbol, qty: text, ...body };
-      save();
+    let qty = quantity;
+    for (let tries = 0; tries < 2 && qty >= Number(inst.min_qty); tries++) {
+      const early = SPACING - (now() - (state.sentAt ?? 0));
+      if (early > 0) await wait(early);
+      state.n++;
+      state.sentAt = now();
+      save(); // the number is spent before the order goes out, so no id is ever used twice
       try {
-        const { order } = await venue.order(state.inFlight);
-        log(`${body.side} ${symbol} ${body.type} ${text} ${order.client_order_id} ${order.status}`);
-        state.inFlight = null;
-        save();
-        return Number(text);
+        await venue.order({ client_order_id: `mf1.${commit8}.${state.n}`, symbol, side, type: 'market', qty: down(qty, inst.qty_increment) });
+        sent++;
+        return qty;
       } catch (err) {
-        if (err.status !== 422) throw err; // unknown fate: the next pass sends the very same order again
-        state.inFlight = null;
-        save();
+        if (err.status !== 422) throw err;
         const cap = Number(/"max_qty":"([\d.]+)"/.exec(err.message)?.[1] ?? 0);
-        if (!cap) log(`refused: ${err.message}`);
-        qty = slice(want, cap * 0.9, Number(inst.min_qty));
-        if (!qty) return 0;
+        if (!cap) { log(`refused: ${err.message}`); await wait(5000); return 0; }
+        qty = slice(quantity, cap * 0.95, Number(inst.min_qty));
       }
     }
     return 0;
   };
 
-  if (state.inFlight) {
-    await venue.order(state.inFlight).catch((err) => { if (err.status !== 422) throw err; });
-    state.inFlight = null;
-    save();
-    return;
+  if (want === 'in') {
+    let cash = Number(account.cash) - BUFFER * equity;
+    for (let i = 0; i < BURST && cash > 0.006 * equity; i++) {
+      const t = touch(coin.symbol);
+      if (!t) { await wait(2000); break; } // the price feed is down
+      const room = Math.min(cash / (t.ask * (1 + FEE)), (0.24 * equity) / t.ask); // the venue takes at most 25% of equity per order
+      const got = await send(coin.symbol, 'buy', slice(room, Math.max(t.askQty, 0), Number(instruments[coin.symbol].min_qty)));
+      cash -= got * t.ask * (1 + FEE);
+      if (!got) await wait(400);
+    }
+    return { busy: cash > 0.006 * equity || sent > 0, ours, target, leader, coin: coin.symbol, odds: coin.odds };
   }
-
-  if (state.phase === 'new') {
-    const history = {};
-    for (const symbol of COINS) history[symbol] = await closes(symbol);
-    state.opening = Number((await venue.account()).equity);
-    state.targets = Object.fromEntries(Object.entries(basket(history, params)).map(([s, w]) => [s, w * state.opening]));
-    Object.assign(state, { phase: 'open', since: now, best: 0 });
-    save();
-  }
-
-  if (state.phase === 'done') return;
-  const mine = (await venue.openOrders()).filter((o) => o.client_order_id.startsWith('mf1.')); // the bind order is mf1:...
-  if (mine.some((o) => o.type === 'market')) return; // still filling: what is owned is not settled yet
-  const positions = await venue.positions();
-
-  if (state.phase === 'open') {
-    const { equity } = await venue.account();
-    const gain = Number(equity) / state.opening - 1;
-    state.best = Math.max(state.best, gain);
-    const why = exitReason({ gain, best: state.best, hoursHeld: (now - state.since) / 3.6e6 }, params) ?? (now >= lastExit ? 'race ending' : null);
-    log(`equity ${equity} gain ${(100 * gain).toFixed(3)}% best ${(100 * state.best).toFixed(3)}% coins ${positions.length} stops ${mine.length}`);
-    if (why) {
-      log(`closing: ${why}`);
-      Object.assign(state, { phase: 'selling', why });
-      save();
-    } else {
-      let bought = 0;
-      if (now - state.since < BUYING && !state.filled) {
-        for (const [symbol, target] of Object.entries(state.targets)) {
-          const p = positions.find((x) => x.symbol === symbol);
-          const gap = target - (p ? p.qty * p.avg_cost : 0);
-          if (gap < DUST * target) continue;
-          bought++;
-          const price = p?.mark_price ?? (await closes(symbol)).at(-1);
-          await send(symbol, { side: 'buy', type: 'market' }, gap / price);
-        }
-      }
-      if (bought) return;
-      state.filled = true;
-      for (const p of positions) {
-        const stops = mine.filter((o) => o.symbol === p.symbol);
-        const bare = p.qty - stops.reduce((a, o) => a + Number(o.qty), 0);
-        if (bare < DUST * p.qty || stops.length >= MAX_STOPS) continue;
-        await send(p.symbol, { side: 'sell', type: 'stop', stop_price: down(p.avg_cost * (1 - BACKSTOP), instruments[p.symbol].price_increment) }, bare);
-      }
-      save();
-      return;
+  for (const p of held) {
+    let left = Number(p.qty);
+    for (let i = 0; i < BURST && left > 0; i++) {
+      const t = touch(p.symbol);
+      if (!t) { await wait(2000); break; } // the price feed is down
+      const got = await send(p.symbol, 'sell', slice(left, t.bidQty, Number(instruments[p.symbol].min_qty)));
+      left -= got;
+      if (!got) await wait(400);
     }
   }
-
-  // Selling. The resting stops go first, so nothing can be sold twice.
-  for (const o of mine) if (!o.cancel_requested) await venue.cancel(o.id).catch((err) => { if (![404, 409].includes(err.status)) throw err; });
-  if (mine.length) return;
-  for (const p of positions) await send(p.symbol, { side: 'sell', type: 'market' }, Number(p.qty));
-  if (!positions.length) {
-    Object.assign(state, { phase: 'done', closing: Number((await venue.account()).equity) });
-    log(`flat at ${state.closing}, ${state.why}`);
-    save();
-  }
+  return { busy: held.length > 0, ours, target, leader, coin: held[0]?.symbol ?? 'cash', odds: coin.odds };
 }
-
-/** Seconds until the next pass: quick while orders are being worked, slow while only watching. */
-export const pause = (state) => (state.phase === 'open' && state.filled ? 20 : 5);
